@@ -1,0 +1,130 @@
+package com.example.h9k
+
+import android.app.Notification
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlin.random.Random
+
+const val NOTIFICATION_ID = 100
+
+
+object WeatherProgressTracker {
+    private val statuses = mutableMapOf<String, Boolean>()
+
+    private val _progressText = MutableStateFlow("Ожидание старта")
+    val progressText: StateFlow<String> = _progressText.asStateFlow()
+
+    @Synchronized
+    fun setStarted(city: String): String {
+        statuses[city] = false
+        val text = buildText()
+        _progressText.value = text
+        return text
+    }
+
+    @Synchronized
+    fun setFinished(city: String): String {
+        statuses[city] = true
+        val text = buildText()
+        _progressText.value = text
+        return text
+    }
+
+    @Synchronized
+    fun setFinalReport(temp: Int) {
+        val text = "Отчёт готов! Средняя температура: ${if(temp > 0) "+" else ""}$temp°C"
+        _progressText.value = text
+    }
+
+    @Synchronized
+    fun clear() {
+        statuses.clear()
+        _progressText.value = "Подготовка..."
+    }
+
+    private fun buildText(): String {
+        val done = statuses.filterValues { it == true }.keys.toList()
+        val inProgress = statuses.filterValues { it == false }.keys.toList()
+
+        return when {
+            done.isEmpty() -> "Загружаем погоду для ${statuses.size} городов…"
+            inProgress.isEmpty() -> "Все данные получены, формируем отчёт…"
+            else -> "Готово: ${done.joinToString(", ")}.\nВ процессе: ${inProgress.joinToString(", ")}…"
+        }
+    }
+}
+
+class WeatherWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val city = inputData.getString("CITY") ?: "Неизвестно"
+
+        val startText = WeatherProgressTracker.setStarted(city)
+        val notification = createNotification(startText)
+
+        val foregroundInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notification)
+        }
+        setForeground(foregroundInfo)
+
+        delay(Random.nextLong(3000, 8000))
+        val temp = Random.nextInt(-10, 30)
+
+        val finishText = WeatherProgressTracker.setFinished(city)
+        updateNotification(finishText)
+
+        return Result.success(workDataOf("TEMP" to temp))
+    }
+
+    private fun createNotification(text: String): Notification {
+        return NotificationCompat.Builder(applicationContext, "WEATHER_CHANNEL")
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle("Сбор данных")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        try {
+            NotificationManagerCompat.from(applicationContext)
+                .notify(NOTIFICATION_ID, createNotification(text))
+        } catch (e: SecurityException) {
+        }
+    }
+}
+
+class ReportWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val temps = inputData.getIntArray("TEMP") ?: intArrayOf()
+        val averageTemp = if (temps.isNotEmpty()) temps.average().toInt() else 0
+
+        WeatherProgressTracker.setFinalReport(averageTemp)
+
+        val finalNotification = NotificationCompat.Builder(applicationContext, "WEATHER_CHANNEL")
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle("Отчёт готов!")
+            .setContentText("Средняя температура: ${if(averageTemp > 0) "+" else ""}$averageTemp°C")
+            .setOngoing(false)
+            .build()
+
+        try {
+            NotificationManagerCompat.from(applicationContext).notify(NOTIFICATION_ID, finalNotification)
+        } catch (e: SecurityException) {}
+
+        return Result.success(workDataOf("AVG_TEMP" to averageTemp))
+    }
+}
